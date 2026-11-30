@@ -13,6 +13,7 @@ import (
 const (
 	defaultDeferredMaxTTL = time.Hour * 24 * 30 // 30 days
 	defaultIdempotencyTTL = time.Hour * 24 * 3  // 3 days
+	extraDeferredMaxTTL   = 3600
 )
 
 // Producer type represents producer instance.
@@ -78,6 +79,9 @@ func NewProducer(config ProducerConfig) (*Producer, error) {
 
 	if config.DeferredMaxTTL == 0 {
 		config.DeferredMaxTTL = defaultDeferredMaxTTL
+	} else if config.DeferredMaxTTL < time.Second {
+		panic(fmt.Sprintf("%s: DeferredMaxTTL must be greater than or equal to 1s",
+			errPref))
 	}
 
 	mgr, err := NewManager(
@@ -131,10 +135,13 @@ func (p *Producer) Send(ctx context.Context, msg Publishing) (string, error) {
 	if msg.Delay > 0 {
 		if msg.Delay < time.Second {
 			msg.Delay = time.Second
+		} else if msg.Delay > p.config.DeferredMaxTTL {
+			msg.Delay = p.config.DeferredMaxTTL
 		}
 
 		extraParams.NowEpoch = now.Unix()
-		extraParams.DeferredMaxTTL = int(p.config.DeferredMaxTTL / time.Second)
+		extraParams.DeferredMaxTTL = int(p.config.DeferredMaxTTL/time.Second) +
+			extraDeferredMaxTTL
 		extraParams.Delay = int(msg.Delay / time.Second)
 	}
 
@@ -182,7 +189,7 @@ func (p *Producer) BulkSend(ctx context.Context, msgs []Publishing) []*SendRespo
 	keys := []string{p.streamPref}
 	now := time.Now().UTC()
 	nowEpoch := now.Unix()
-	dfrMaxTTL := int(p.config.DeferredMaxTTL / time.Second)
+	dfrMaxTTL := int(p.config.DeferredMaxTTL/time.Second) + extraDeferredMaxTTL
 	idmpTTL := int(p.config.IdempotencyTTL / time.Second)
 
 	for i, msg := range msgs {
@@ -209,6 +216,8 @@ func (p *Producer) BulkSend(ctx context.Context, msgs []Publishing) []*SendRespo
 		if msg.Delay > 0 {
 			if msg.Delay < time.Second {
 				msg.Delay = time.Second
+			} else if msg.Delay > p.config.DeferredMaxTTL {
+				msg.Delay = p.config.DeferredMaxTTL
 			}
 
 			extraParams.NowEpoch = nowEpoch
