@@ -1,0 +1,390 @@
+package rq
+
+import (
+	"strings"
+
+	"github.com/go-redis/redis/v8"
+)
+
+var luaSendMessage = strings.Join([]string{luaGetIdempotencyKeyFunc,
+	luaCheckIdempotencyKey, luaGetStreamKeyFunc, luaGetDeferredMessagesKey,
+	luaGetDeferredMessagesIndexKey, luaGenDeferredMessageIDFunc, luaSetIdempotencyKey, `
+
+  local stream_pref = KEYS[1]
+  local extra_params = cjson.decode(ARGV[1])
+
+  local msg = {
+    send_time = extra_params["now"],
+  }
+
+	for i = 2, #ARGV, 2 do
+    msg[ARGV[i]] = ARGV[i+1]
+  end
+
+	redis.replicate_commands()
+
+  local corr_id
+
+  if extra_params["enable_idempotency"] and msg["correlation_id"] then
+    corr_id = msg["correlation_id"]
+    local err = check_idempotency_key(stream_pref, corr_id, extra_params["idempotency_ttl"])
+
+    if err then
+      return err
+    end
+  end
+
+  local stream = get_stream_key(stream_pref, msg["priority"])
+  local id
+
+  if extra_params["delay"] then
+    local exists_cnt = redis.call("EXISTS", stream)
+
+    if exists_cnt == 0 then
+      return nil
+    end
+
+    id = gen_deferred_message_id(stream_pref, extra_params["now_epoch"])
+    local deferred_until = extra_params["now_epoch"] + extra_params["delay"]
+    msg["id"] = id
+    msg["deferred_until"] = deferred_until
+
+    local dfr_msgs_key = get_deferred_messages_key(stream_pref)
+    redis.call("HSET", dfr_msgs_key, id, cjson.encode(msg))
+    redis.call("EXPIRE", dfr_msgs_key, extra_params["deferred_max_ttl"])
+
+    local dfr_idx_key = get_deferred_index_key(stream_pref)
+    redis.call("ZADD", dfr_idx_key, deferred_until, id)
+    redis.call("EXPIRE", dfr_idx_key, extra_params["deferred_max_ttl"])
+  else
+    local msg_arr = {}
+
+    for k, v in pairs(msg) do
+      table.insert(msg_arr, k)
+      table.insert(msg_arr, v)
+    end
+
+    id = redis.call("XADD", stream, "NOMKSTREAM", "*", unpack(msg_arr))
+
+    if not id then
+      return nil
+    end
+
+    id = string.format("%d.%s", msg["priority"], id)
+  end
+
+  if extra_params["enable_idempotency"] and corr_id then
+    set_idempotency_key(stream_pref, corr_id, extra_params["idempotency_ttl"])
+  end
+
+  return id
+`}, "\n")
+
+var luaEnsureStreams = strings.Join([]string{luaGetStreamKeyFunc, `
+  local stream_pref = KEYS[1]
+  local consumer_group = ARGV[1]
+  local priority_count = tonumber(ARGV[2])
+
+	redis.replicate_commands()
+
+  for pr = 0, priority_count-1 do
+    local stream = get_stream_key(stream_pref, pr)
+    local reply = redis.pcall("XGROUP", "CREATE", stream, consumer_group, 0, "MKSTREAM")
+
+    if reply["err"] then
+      local err = reply["err"]
+
+      if not string.find(err, "BUSYGROUP ") then
+        return err
+      end
+    end
+  end
+
+  return redis.status_reply("OK")
+`}, "\n")
+
+var luaDeleteConsumers = strings.Join([]string{luaGetStreamKeyFunc, `
+  local stream_pref = KEYS[1]
+  local priority_count = tonumber(ARGV[1])
+  local min_idle = tonumber(ARGV[2])
+
+	redis.replicate_commands()
+
+  local deleted_count = 0
+
+  for pr = 0, priority_count-1 do
+    local stream = get_stream_key(stream_pref, pr)
+    local groups_info = redis.call("XINFO", "GROUPS", stream)
+
+    for i, group_info in ipairs(groups_info) do
+      local group = group_info[2]
+      local consumers_info = redis.call("XINFO", "CONSUMERS", stream, group)
+
+      for i, cons_info in ipairs(consumers_info) do
+        local cons = cons_info[2]
+        local idle = cons_info[6]
+
+        if idle >= min_idle then
+          redis.call("XGROUP", "DELCONSUMER", stream, group, cons)
+          deleted_count = deleted_count + 1
+        end
+      end
+    end
+  end
+
+  return deleted_count
+`}, "\n")
+
+var luaDeleteDeferredMessages = strings.Join([]string{luaGetDeferredMessagesKey,
+	luaGetDeferredMessagesIndexKey, `
+
+  local stream_pref = KEYS[1]
+  local ids = ARGV
+
+  redis.replicate_commands()
+
+  local dfr_idx_key = get_deferred_index_key(stream_pref)
+  local delCnt = redis.call('ZREM', dfr_idx_key, unpack(ids))
+
+  local dfr_msgs_key = get_deferred_messages_key(stream_pref)
+  redis.call('HDEL', dfr_msgs_key, unpack(ids))
+
+  return delCnt
+`}, "\n")
+
+var luaProcessDeferredMessages = strings.Join([]string{luaGetStreamKeyFunc,
+	luaGetDeferredMessagesKey, luaGetDeferredMessagesIndexKey, `
+
+  local stream_pref = KEYS[1]
+  local now = tonumber(ARGV[1])
+  local limit = tonumber(ARGV[2])
+
+  redis.replicate_commands()
+
+  local dfr_idx_key = get_deferred_index_key(stream_pref)
+  local ids = redis.call("ZRANGEBYSCORE", dfr_idx_key, 0, now, "LIMIT", 0, limit)
+
+  if #ids == 0 then
+    return 0
+  end
+
+  local dfr_msgs_key = get_deferred_messages_key(stream_pref)
+  local msgs = redis.call("HMGET", dfr_msgs_key, unpack(ids))
+
+  for i, msg_str in ipairs(msgs) do
+    local msg = cjson.decode(msg_str)
+    msg['id'] = nil
+    msg['deferred_until'] = nil
+
+    local msg_arr = {}
+
+    for k, v in pairs(msg) do
+      table.insert(msg_arr, k)
+      table.insert(msg_arr, v)
+    end
+
+    local stream_key = get_stream_key(stream_pref, msg["priority"])
+    local id = redis.call("XADD", stream_key, "*", unpack(msg_arr))
+  end
+
+  redis.call('ZREM', dfr_idx_key, unpack(ids))
+  redis.call('HDEL', dfr_msgs_key, unpack(ids))
+
+  return #ids
+`}, "\n")
+
+var luaListDeferredMessages = strings.Join([]string{luaGetDeferredMessagesKey,
+	luaGetDeferredMessagesIndexKey, `
+
+  local stream_pref = KEYS[1]
+  local min = ARGV[1]
+  local max = ARGV[2]
+
+  redis.replicate_commands()
+
+  local dfr_idx_key = get_deferred_index_key(stream_pref)
+  local ids = redis.call("ZRANGE", dfr_idx_key, min, max)
+
+  if #ids == 0 then
+    return {}
+  end
+
+  local dfr_msgs_key = get_deferred_messages_key(stream_pref)
+  return redis.call("HMGET", dfr_msgs_key, unpack(ids))
+`}, "\n")
+
+var luaDeleteStreams = strings.Join([]string{luaGetStreamKeyFunc,
+	luaGetDeferredMessagesKey, luaGetDeferredMessagesIndexKey, `
+
+  local stream_pref = KEYS[1]
+  local priority_count = tonumber(ARGV[1])
+  local if_empty = tonumber(ARGV[2])
+  local if_unused = tonumber(ARGV[3])
+
+  redis.replicate_commands()
+
+  local dfr_msgs_key = get_deferred_messages_key(stream_pref)
+  local dfr_idx_key = get_deferred_index_key(stream_pref)
+
+  if if_empty > 0 then
+    for pr = 0, priority_count-1 do
+      local stream = get_stream_key(stream_pref, pr)
+      local stream_len = redis.call("XLEN", stream)
+
+      if stream_len > 0 then
+        return 0
+      end
+    end
+
+    local dfr_count = redis.call("HLEN", dfr_msgs_key)
+
+    if dfr_count > 0 then
+      return 0
+    end
+  end
+
+  if if_unused > 0 then
+    for pr = 0, priority_count-1 do
+      local stream = get_stream_key(stream_pref, pr)
+      local groups_info = redis.call("XINFO", "GROUPS", stream)
+
+      for i, group_info in ipairs(groups_info) do
+        local cons_count = group_info[4]
+
+        if cons_count > 0 then
+          return 0
+        end
+      end
+    end
+  end
+
+  for pr = 0, priority_count-1 do
+    local stream = get_stream_key(stream_pref, pr)
+		local nacks_key = string.format("%s.nacks", stream)
+    redis.call("DEL", stream, nacks_key)
+  end
+
+	redis.call("DEL", dfr_msgs_key, dfr_idx_key)
+
+  return 1
+`}, "\n")
+
+var luaConformConsumerGroupID = strings.Join([]string{luaGetStreamKeyFunc, `
+  local stream_pref = KEYS[1]
+  local consumer_group = ARGV[1]
+  local priority_count = tonumber(ARGV[2])
+  local max_advance = tonumber(ARGV[3])
+
+	redis.replicate_commands()
+
+  local conformed_cnt = 0
+
+  for pr = 0, priority_count-1 do
+    local stream = get_stream_key(stream_pref, pr)
+    local stream_info = redis.call("XINFO", "STREAM", stream)
+    local first_entry = stream_info[12]
+
+    if first_entry then
+      local first_entry_ts = tonumber(string.match(first_entry[1], "^(%d+)%-"))
+      local groups_info = redis.call("XINFO", "GROUPS", stream)
+
+      for i, group_info in ipairs(groups_info) do
+        local last_delivered_ts = tonumber(string.match(group_info[8], "^(%d+)%-"))
+
+        local pending_info = redis.call("XPENDING", stream, group_info[2])
+        local min_pending_ts = 0
+
+        if pending_info[2] then
+          min_pending_ts = tonumber(string.match(pending_info[2], "^(%d+)%-"))
+        end
+
+        if last_delivered_ts and first_entry_ts and
+            (min_pending_ts == 0 or first_entry_ts < min_pending_ts) and
+            last_delivered_ts - first_entry_ts > max_advance then
+
+          redis.call("XGROUP", "SETID", stream, consumer_group, 0)
+          conformed_cnt = conformed_cnt + 1
+        end
+      end
+    end
+  end
+
+  return conformed_cnt
+`}, "\n")
+
+var luaGetIdempotencyKeyFunc = `
+	local function get_idempotency_key(stream_pref, corr_id)
+		return string.format("%s.idmp.%s", stream_pref, corr_id)
+	end
+`
+
+var luaGetStreamKeyFunc = `
+	local function get_stream_key(stream_pref, priority)
+    return string.format("%s.%d", stream_pref, priority)
+	end
+`
+
+var luaGetDeferredMessagesKey = `
+  local function get_deferred_messages_key(stream_pref)
+    return string.format("%s.deferred_msgs", stream_pref)
+  end
+`
+
+var luaGetDeferredMessagesIndexKey = `
+  local function get_deferred_index_key(stream_pref)
+    return string.format("%s.deferred_idx", stream_pref)
+  end
+`
+
+var luaGenDeferredMessageIDFunc = `
+	local function gen_deferred_message_id(stream_pref, now)
+    local seq_key = string.format("%s.deferred.%s", stream_pref, now)
+    local seq_val = redis.call("INCR", seq_key)
+
+    redis.call("EXPIRE", seq_key, 10)
+
+    return string.format("d.%s-%s", now, seq_val - 1)
+	end
+`
+
+var luaCheckIdempotencyKey = `
+	local function check_idempotency_key(stream_pref, corr_id)
+		local idmp_key = get_idempotency_key(stream_pref, corr_id)
+		local exists = redis.call("EXISTS", idmp_key)
+
+		if exists == 1 then
+			return redis.error_reply("DUPFOUND message duplicate found")
+		end
+
+		return
+	end
+`
+
+var luaSetIdempotencyKey = `
+	local function set_idempotency_key(stream_pref, corr_id, idmp_ttl)
+		local idmp_key = get_idempotency_key(stream_pref, corr_id)
+		redis.call("SET", idmp_key, "", "EX", idmp_ttl)
+	end
+`
+
+var luaScripts = map[string]*redis.Script{
+	"SendMessage":             redis.NewScript(luaSendMessage),
+	"EnsureStreams":           redis.NewScript(luaEnsureStreams),
+	"DeleteConsumers":         redis.NewScript(luaDeleteConsumers),
+	"ListDeferredMessages":    redis.NewScript(luaListDeferredMessages),
+	"DeleteDeferredMessages":  redis.NewScript(luaDeleteDeferredMessages),
+	"ProcessDeferredMessages": redis.NewScript(luaProcessDeferredMessages),
+	"DeleteStreams":           redis.NewScript(luaDeleteStreams),
+	"ConformConsumerGroupID":  redis.NewScript(luaConformConsumerGroupID),
+}
+
+var luaScriptSrcs = map[string]string{
+	luaScripts["SendMessage"].Hash():             luaSendMessage,
+	luaScripts["EnsureStreams"].Hash():           luaEnsureStreams,
+	luaScripts["DeleteConsumers"].Hash():         luaDeleteConsumers,
+	luaScripts["ListDeferredMessages"].Hash():    luaListDeferredMessages,
+	luaScripts["DeleteDeferredMessages"].Hash():  luaDeleteDeferredMessages,
+	luaScripts["ProcessDeferredMessages"].Hash(): luaProcessDeferredMessages,
+	luaScripts["DeleteStreams"].Hash():           luaDeleteStreams,
+	luaScripts["ConformConsumerGroupID"].Hash():  luaConformConsumerGroupID,
+}
