@@ -103,7 +103,7 @@ var luaEnsureStreams = strings.Join([]string{luaGetStreamKeyFunc, `
   return redis.status_reply("OK")
 `}, "\n")
 
-var luaDeleteConsumers = strings.Join([]string{luaGetStreamKeyFunc, `
+var luaDeleteConsumers = strings.Join([]string{luaGetField, luaGetStreamKeyFunc, `
   local stream_pref = KEYS[1]
   local priority_count = tonumber(ARGV[1])
   local min_idle = tonumber(ARGV[2])
@@ -117,12 +117,12 @@ var luaDeleteConsumers = strings.Join([]string{luaGetStreamKeyFunc, `
     local groups_info = redis.call("XINFO", "GROUPS", stream)
 
     for i, group_info in ipairs(groups_info) do
-      local group = group_info[2]
+      local group = get_field(group_info, "name")
       local consumers_info = redis.call("XINFO", "CONSUMERS", stream, group)
 
       for i, cons_info in ipairs(consumers_info) do
-        local cons = cons_info[2]
-        local idle = cons_info[6]
+        local cons = get_field(cons_info, "name")
+        local idle = get_field(cons_info, "idle")
 
         if idle >= min_idle then
           redis.call("XGROUP", "DELCONSUMER", stream, group, cons)
@@ -213,7 +213,7 @@ var luaListDeferredMessages = strings.Join([]string{luaGetDeferredMessagesKey,
   return redis.call("HMGET", dfr_msgs_key, unpack(ids))
 `}, "\n")
 
-var luaDeleteStreams = strings.Join([]string{luaGetStreamKeyFunc,
+var luaDeleteStreams = strings.Join([]string{luaGetField, luaGetStreamKeyFunc,
 	luaGetDeferredMessagesKey, luaGetDeferredMessagesIndexKey, `
 
   local stream_pref = KEYS[1]
@@ -249,7 +249,7 @@ var luaDeleteStreams = strings.Join([]string{luaGetStreamKeyFunc,
       local groups_info = redis.call("XINFO", "GROUPS", stream)
 
       for i, group_info in ipairs(groups_info) do
-        local cons_count = group_info[4]
+        local cons_count = get_field(group_info, "consumers")
 
         if cons_count > 0 then
           return 0
@@ -269,7 +269,9 @@ var luaDeleteStreams = strings.Join([]string{luaGetStreamKeyFunc,
   return 1
 `}, "\n")
 
-var luaConformConsumerGroupID = strings.Join([]string{luaGetStreamKeyFunc, `
+var luaConformConsumerGroupID = strings.Join([]string{luaGetField,
+	luaGetStreamKeyFunc, `
+
   local stream_pref = KEYS[1]
   local consumer_group = ARGV[1]
   local priority_count = tonumber(ARGV[2])
@@ -282,16 +284,20 @@ var luaConformConsumerGroupID = strings.Join([]string{luaGetStreamKeyFunc, `
   for pr = 0, priority_count-1 do
     local stream = get_stream_key(stream_pref, pr)
     local stream_info = redis.call("XINFO", "STREAM", stream)
-    local first_entry = stream_info[12]
+    local first_entry = get_field(stream_info, "first-entry")
 
     if first_entry then
       local first_entry_ts = tonumber(string.match(first_entry[1], "^(%d+)%-"))
       local groups_info = redis.call("XINFO", "GROUPS", stream)
 
       for i, group_info in ipairs(groups_info) do
-        local last_delivered_ts = tonumber(string.match(group_info[8], "^(%d+)%-"))
+        local group = get_field(group_info, "name")
+        local last_delivered_id = get_field(group_info, "last-delivered-id")
 
-        local pending_info = redis.call("XPENDING", stream, group_info[2])
+        local last_delivered_ts = tonumber(string.match(last_delivered_id,
+          "^(%d+)%-"))
+
+        local pending_info = redis.call("XPENDING", stream, group)
         local min_pending_ts = 0
 
         if pending_info[2] then
@@ -365,6 +371,18 @@ var luaSetIdempotencyKey = `
 		local idmp_key = get_idempotency_key(stream_pref, corr_id)
 		redis.call("SET", idmp_key, "", "EX", idmp_ttl)
 	end
+`
+
+var luaGetField = `
+  local function get_field(flat_map, name)
+    for i = 1, #flat_map, 2 do
+      if flat_map[i] == name then
+        return flat_map[i + 1]
+      end
+    end
+
+    return nil
+  end
 `
 
 var luaScripts = map[string]*redis.Script{
