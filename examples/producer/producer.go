@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"git.aqq.me/go/rq"
-	"github.com/go-redis/redis/v8"
+	"github.com/redis/go-redis/v9"
 )
 
 func init() {
@@ -23,7 +23,7 @@ func init() {
 func main() {
 	rdb := redis.NewUniversalClient(
 		&redis.UniversalOptions{
-			Addrs:           []string{"localhost:7001", "localhost:7002"},
+			Addrs:           []string{"localhost:6379"},
 			MaxRetries:      3,
 			MinRetryBackoff: 1000 * time.Millisecond,
 			MaxRetryBackoff: 5000 * time.Millisecond,

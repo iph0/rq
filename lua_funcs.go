@@ -3,7 +3,7 @@ package rq
 import (
 	"strings"
 
-	"github.com/go-redis/redis/v8"
+	"github.com/redis/go-redis/v9"
 )
 
 var luaSendMessage = strings.Join([]string{luaGetIdempotencyKeyFunc,

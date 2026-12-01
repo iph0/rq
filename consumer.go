@@ -11,8 +11,8 @@ import (
 
 	"git.aqq.me/go/idgen"
 	"git.aqq.me/go/retrier"
-	"github.com/go-redis/redis/v8"
 	"github.com/iph0/merger"
+	"github.com/redis/go-redis/v9"
 )
 
 const defaultRetryInterval = 3 * time.Second

@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-redis/redis/v8"
 	"github.com/iph0/merger"
+	"github.com/redis/go-redis/v9"
 )
 
 // QueueOverseer type represents queue overseer instance
