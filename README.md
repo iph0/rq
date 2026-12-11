@@ -8,14 +8,15 @@ processing and queue management.
 
 Features include:
 
-- Delayed publishing and batch publishing.
-- Explicit acknowledgments (`Ack` / `Nack`), configurable acknowledgment
-  timeouts, and automatic redelivery up to a configurable delivery limit.
-- Optional publishing deduplication using correlation IDs and a configurable TTL.
+- Delayed and batch publishing.
+- Explicit acknowledgments (`Ack` / `Nack`), configurable acknowledgment timeouts,
+  and automatic redelivery up to a configurable delivery limit.
+- Optional message deduplication during publishing using correlation IDs and a
+  configurable TTL.
 - Message headers, application IDs, and binary payloads.
-- Queue grouping and management APIs for inspecting queues, consumers,
-  and messages.
-- Background maintenance for cleaning up idle consumers and repairing
-  missing queue streams and metadata.
+- Queue grouping and management APIs for inspecting queues, consumers, and messages.
+- Background maintenance for cleaning up idle consumers and repairing missing
+  queue streams and metadata.
 
-For quick start, see the [producer](examples/producer/producer.go) and [consumer](examples/consumer/consumer.go) examples.
+For quick start, see the [producer](examples/producer/producer.go) and
+[consumer](examples/consumer/consumer.go) examples.
