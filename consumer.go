@@ -666,7 +666,7 @@ func (c *Consumer) alert(severity AlertSeverity, msg string) {
 	}
 }
 
-// Ack method acknowledges the message.
+// Ack method asynchronously acknowledges the message.
 func (d *Delivery) Ack() error {
 	c := d.consumer
 	c.mx.Lock()
@@ -689,7 +689,7 @@ func (d *Delivery) Ack() error {
 	return nil
 }
 
-// Nack method declines the message.
+// Nack method asynchronously declines the message.
 func (d *Delivery) Nack() error {
 	c := d.consumer
 	c.mx.Lock()
